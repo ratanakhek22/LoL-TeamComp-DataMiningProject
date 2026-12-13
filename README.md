@@ -80,6 +80,31 @@ Run the tests with `pytest`.
 - **Next time:** aim for the last 3 patches only (about `--days 28`), and cap each region with `--max-matches 30000` so the crawl finishes overnight.
 - Long runs hit occasional dropped connections; the crawler now retries these automatically.
 
+## Linking matches to players
+
+The first crawl stored draft fields only. `collect/player_refetch.py` fetches those matches again to link each pick to a player, then gets each player's champion mastery and solo queue rank. Results go into new tables in `data/raw/ranked.db` (`participants`, `mastery`, `player_rank`, plus bookkeeping tables).
+
+Players are identified in analysis tables by `player_key`, a salted hash of their Riot ID (puuid). Raw puuids are kept only in the local `player_ids` table, because the mastery and rank calls need them. Like the rest of `data/raw/`, none of this is committed.
+
+One-time setup: add a salt to `.env` (any long random string; keep it the same for every run, or keys won't match across runs):
+
+```bash
+python -c "import secrets; print('PLAYER_ID_SALT=' + secrets.token_hex(16))" >> .env
+```
+
+Each region runs as two processes with separate rate limits, so start both, in two terminals:
+
+```bash
+python -m collect.player_refetch --platform na1 --patch 16.21 --phase matches
+python -m collect.player_refetch --platform na1 --phase players
+```
+
+The players process keeps picking up new players while the matches process runs, and stops about 10 minutes after the matches process finishes. Repeat for `kr`, `euw1` and `vn2` (8 terminals for all four regions).
+
+- **Resumable:** Ctrl+C at any time; the same command continues where it stopped.
+- **Time:** about 7 hours per region for the 16.21 matches (16–21k each). The players process makes 2 calls per player (~1,400 players/hour); `--no-rank` halves that.
+- **Test run first:** add `--max-matches 50` (matches) or `--max-players 20` (players).
+
 ## Disclaimer
 
 CompSense isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games and all associated properties are trademarks or registered trademarks of Riot Games, Inc.
