@@ -105,6 +105,13 @@ The players process keeps picking up new players while the matches process runs,
 - **Time:** about 7 hours per region for the 16.21 matches (16–21k each). The players process makes 2 calls per player (~1,400 players/hour); `--no-rank` halves that.
 - **Test run first:** add `--max-matches 50` (matches) or `--max-players 20` (players).
 
+## Notebooks
+
+| Notebook | Status | What it covers |
+|---|---|---|
+| [`01_eda.ipynb`](notebooks/01_eda.ipynb) | Frozen (Dec 2026) | EDA of the first crawl: data quality, regions and patches, champions, roles, synergy, draft-only baselines. Kept for reference and not updated; later notebooks build on it instead of repeating it. |
+| [`02_refetch_data_check.ipynb`](notebooks/02_refetch_data_check.ipynb) | Current | Checks that `ranked.db` is intact after the player re-fetch and that the new tables are complete and consistent with the original picks. |
+
 ## Disclaimer
 
 CompSense isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games and all associated properties are trademarks or registered trademarks of Riot Games, Inc.
