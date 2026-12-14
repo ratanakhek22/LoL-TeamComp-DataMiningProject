@@ -1,22 +1,45 @@
-"""Crawl ranked solo queue drafts from the Riot API into SQLite.
+"""Collect ranked solo queue data from the Riot API into SQLite.
 
-Pipeline:
-  1. Get Master / Grandmaster / Challenger players for a platform (League-V4).
-  2. For each player, get their recent ranked solo match IDs (Match-V5).
-  3. Fetch each match once (deduplicated) and store draft-level fields only:
-     champions, positions, bans, patch, duration, and winning team.
+One script, three phases (--phase), all writing to data/raw/ranked.db:
 
-The crawl is resumable: players and matches already processed are recorded in
-the database, so you can stop it (Ctrl+C) and run it again later.
+  crawl    (default) Get Master / Grandmaster / Challenger players for a
+           platform (League-V4), collect their recent ranked solo match IDs
+           (Match-V5) and fetch each match once. Stores draft-level fields
+           (champions, positions, bans, patch, duration, winning team) and,
+           when PLAYER_ID_SALT is set, links each pick to a player.
+  matches  Re-fetch matches that were crawled without player links (the first
+           crawl stored drafts only) and fill in the player links.
+  players  Fetch champion mastery and solo queue rank for every linked player.
+           Uses the platform host, so it has its own rate limit and can run
+           next to a crawl or matches process for the same platform.
+
+Tables:
+  players, matches, picks, bans   the draft crawl
+  participants   one row per pick: hashed player key + per-game stats
+  player_ids     player key -> puuid (needed for the mastery/rank calls)
+  mastery        champion mastery per player and champion
+  player_rank    ranked solo queue tier, LP, wins and losses per player
+  refetch_status which matches have player links
+  player_status  which players have had mastery/rank fetched
+
+Analysis tables only use `player_key`, a salted hash of the puuid. The salt
+lives in .env (PLAYER_ID_SALT) so keys stay stable between runs and never
+appear in code. Raw puuids are kept only in `players` and `player_ids`, for
+the API calls.
+
+Every phase is resumable: stop with Ctrl+C and run the same command again.
 
 Usage (from the repo root):
     python -m collect.riot_crawler --check
     python -m collect.riot_crawler --platform na1 --days 14
+    python -m collect.riot_crawler --platform na1 --patch 16.21 --phase matches
+    python -m collect.riot_crawler --platform na1 --phase players
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import sqlite3
 import sys
@@ -179,6 +202,62 @@ CREATE TABLE IF NOT EXISTS bans (
     PRIMARY KEY (match_id, team_id, pick_turn)
 );
 CREATE INDEX IF NOT EXISTS idx_matches_patch ON matches(patch);
+
+-- player linking (see "players" section below)
+CREATE TABLE IF NOT EXISTS refetch_status (
+    match_id   TEXT PRIMARY KEY,
+    status     TEXT NOT NULL,      -- 'ok' or 'missing'
+    fetched_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS participants (
+    match_id           TEXT NOT NULL,
+    slot               INTEGER NOT NULL,  -- same slot numbering as picks
+    player_key         TEXT NOT NULL,     -- salted hash of the puuid
+    team_id            INTEGER,
+    position           TEXT,
+    champion_id        INTEGER,
+    win                INTEGER,
+    kills              INTEGER,
+    deaths             INTEGER,
+    assists            INTEGER,
+    gold_earned        INTEGER,
+    cs                 INTEGER,           -- lane minions + jungle monsters
+    damage_to_champs   INTEGER,
+    vision_score       INTEGER,
+    kill_participation REAL,
+    gold_per_min       REAL,
+    damage_per_min     REAL,
+    PRIMARY KEY (match_id, slot)
+);
+CREATE INDEX IF NOT EXISTS idx_participants_player ON participants(player_key);
+CREATE TABLE IF NOT EXISTS player_ids (
+    player_key TEXT PRIMARY KEY,
+    puuid      TEXT NOT NULL,
+    platform   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS player_status (
+    player_key TEXT PRIMARY KEY,
+    status     TEXT NOT NULL,      -- 'ok' or 'missing'
+    fetched_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS mastery (
+    player_key      TEXT NOT NULL,
+    champion_id     INTEGER NOT NULL,
+    champion_level  INTEGER,
+    champion_points INTEGER,
+    last_play_time  INTEGER,           -- epoch ms
+    fetched_at      INTEGER,
+    PRIMARY KEY (player_key, champion_id)
+);
+CREATE TABLE IF NOT EXISTS player_rank (
+    player_key TEXT PRIMARY KEY,
+    tier       TEXT,                   -- NULL if unranked in solo queue
+    division   TEXT,
+    lp         INTEGER,
+    wins       INTEGER,
+    losses     INTEGER,
+    fetched_at INTEGER
+);
 """
 
 
@@ -269,6 +348,180 @@ def save_match(conn, match_id: str, platform: str, parsed: dict | None,
     return status
 
 
+# ---------------------------------------------------------------- players
+
+def load_salt(required: bool = True) -> str | None:
+    """PLAYER_ID_SALT from the environment (.env is loaded by load_api_key).
+
+    If it is not set: exit when required, otherwise return None.
+    """
+    salt = os.environ.get("PLAYER_ID_SALT", "").strip()
+    if not salt or salt == "your-salt-here":
+        if not required:
+            return None
+        sys.exit(
+            "PLAYER_ID_SALT is not set. Add a line like this to your .env file\n"
+            "(any long random string; keep it the same for every run):\n"
+            "  PLAYER_ID_SALT=<output of: python -c \"import secrets; print(secrets.token_hex(16))\">"
+        )
+    return salt
+
+
+def player_key(puuid: str, salt: str) -> str:
+    return hashlib.sha256(f"{salt}:{puuid}".encode()).hexdigest()[:20]
+
+
+def parse_participants(data: dict, salt: str) -> list[dict]:
+    """Per-player rows from a Match-V5 response. puuid is returned separately."""
+    rows = []
+    for slot, p in enumerate(data["info"]["participants"]):
+        ch = p.get("challenges") or {}
+        rows.append({
+            "slot": slot,
+            "puuid": p["puuid"],
+            "player_key": player_key(p["puuid"], salt),
+            "team_id": p.get("teamId"),
+            "position": p.get("teamPosition") or "",
+            "champion_id": p.get("championId"),
+            "win": int(bool(p.get("win"))),
+            "kills": p.get("kills"),
+            "deaths": p.get("deaths"),
+            "assists": p.get("assists"),
+            "gold_earned": p.get("goldEarned"),
+            "cs": (p.get("totalMinionsKilled") or 0) + (p.get("neutralMinionsKilled") or 0),
+            "damage_to_champs": p.get("totalDamageDealtToChampions"),
+            "vision_score": p.get("visionScore"),
+            "kill_participation": ch.get("killParticipation"),
+            "gold_per_min": ch.get("goldPerMinute"),
+            "damage_per_min": ch.get("damagePerMinute"),
+        })
+    return rows
+
+
+PARTICIPANT_COLS = ["slot", "player_key", "team_id", "position", "champion_id", "win",
+                    "kills", "deaths", "assists", "gold_earned", "cs", "damage_to_champs",
+                    "vision_score", "kill_participation", "gold_per_min", "damage_per_min"]
+
+
+def save_refetch(conn, match_id: str, platform: str, rows: list[dict] | None, now: int) -> str:
+    status = "ok" if rows else "missing"
+    with conn:
+        if rows:
+            placeholders = ",".join("?" * (len(PARTICIPANT_COLS) + 1))
+            conn.executemany(
+                f"INSERT OR REPLACE INTO participants (match_id, {', '.join(PARTICIPANT_COLS)}) "
+                f"VALUES ({placeholders})",
+                [(match_id, *[r[c] for c in PARTICIPANT_COLS]) for r in rows],
+            )
+            conn.executemany(
+                "INSERT OR IGNORE INTO player_ids (player_key, puuid, platform) VALUES (?,?,?)",
+                [(r["player_key"], r["puuid"], platform) for r in rows],
+            )
+        conn.execute("INSERT OR REPLACE INTO refetch_status VALUES (?,?,?)", (match_id, status, now))
+    return status
+
+
+def pending_matches(conn, platform: str, patch: str | None) -> list[str]:
+    sql = ("SELECT m.match_id FROM matches m LEFT JOIN refetch_status r USING (match_id) "
+           "WHERE m.status='ok' AND m.platform=? AND r.match_id IS NULL")
+    args = [platform]
+    if patch:
+        sql += " AND m.patch=?"
+        args.append(patch)
+    return [row[0] for row in conn.execute(sql + " ORDER BY m.game_creation DESC", args)]
+
+
+def refetch_matches(client, conn, platform, *, patch, salt, max_matches=None, clock=time.time):
+    region = PLATFORM_TO_REGION[platform]
+    todo = pending_matches(conn, platform, patch)
+    if max_matches:
+        todo = todo[:max_matches]
+    print(f"{len(todo)} matches left to re-fetch on {platform}" + (f" (patch {patch})" if patch else ""))
+    stats = {"ok": 0, "missing": 0}
+    started = clock()
+    for i, match_id in enumerate(todo, 1):
+        data = client.get(region, f"/lol/match/v5/matches/{match_id}")
+        rows = parse_participants(data, salt) if data else None
+        stats[save_refetch(conn, match_id, platform, rows, int(clock()))] += 1
+        if i % 100 == 0:
+            rate = i / max(clock() - started, 1) * 3600
+            print(f"  {i}/{len(todo)} matches ({rate:.0f}/hour)")
+    return stats
+
+
+def save_player(conn, key: str, mastery: list | None, entries: list | None, now: int,
+                with_rank: bool) -> str:
+    status = "missing" if mastery is None else "ok"
+    with conn:
+        if mastery:
+            conn.executemany(
+                "INSERT OR REPLACE INTO mastery VALUES (?,?,?,?,?,?)",
+                [(key, m["championId"], m.get("championLevel"), m.get("championPoints"),
+                  m.get("lastPlayTime"), now) for m in mastery],
+            )
+        if with_rank:
+            solo = next((e for e in (entries or []) if e.get("queueType") == "RANKED_SOLO_5x5"), None)
+            conn.execute(
+                "INSERT OR REPLACE INTO player_rank VALUES (?,?,?,?,?,?,?)",
+                (key, solo and solo.get("tier"), solo and solo.get("rank"),
+                 solo and solo.get("leaguePoints"), solo and solo.get("wins"),
+                 solo and solo.get("losses"), now),
+            )
+        conn.execute("INSERT OR REPLACE INTO player_status VALUES (?,?,?)", (key, status, now))
+    return status
+
+
+def pending_players(conn, platform: str) -> list[tuple[str, str]]:
+    return conn.execute(
+        "SELECT i.player_key, i.puuid FROM player_ids i LEFT JOIN player_status s USING (player_key) "
+        "WHERE i.platform=? AND s.player_key IS NULL ORDER BY i.rowid", (platform,)).fetchall()
+
+
+def fetch_players(client, conn, platform, *, with_rank=True, follow=True, poll_seconds=60,
+                  max_players=None, clock=time.time, sleep=time.sleep):
+    """Fetch mastery (and rank) for players found by the matches phase.
+
+    With follow=True, keeps waiting for new players while the matches phase
+    still has matches left on this platform.
+    """
+    stats = {"ok": 0, "missing": 0}
+    started = clock()
+    done = 0
+    while True:
+        todo = pending_players(conn, platform)
+        if not todo:
+            # keep waiting while the matches phase is still finding new players
+            # (or for a grace period at start, in case it hasn't saved anything yet)
+            if follow and (_matches_phase_active(conn, platform, clock)
+                           or clock() - started < IDLE_SECONDS):
+                sleep(poll_seconds)
+                continue
+            break
+        print(f"{len(todo)} players waiting on {platform}")
+        for key, puuid in todo:
+            mastery = client.get(platform, f"/lol/champion-mastery/v4/champion-masteries/by-puuid/{puuid}")
+            entries = client.get(platform, f"/lol/league/v4/entries/by-puuid/{puuid}") if with_rank else None
+            stats[save_player(conn, key, mastery, entries, int(clock()), with_rank)] += 1
+            done += 1
+            if done % 100 == 0:
+                rate = done / max(clock() - started, 1) * 3600
+                print(f"  {done} players ({rate:.0f}/hour)")
+            if max_players and done >= max_players:
+                return stats
+    return stats
+
+
+IDLE_SECONDS = 600
+
+
+def _matches_phase_active(conn, platform, clock, idle_seconds=IDLE_SECONDS) -> bool:
+    """True if the matches phase saved something on this platform recently."""
+    row = conn.execute(
+        "SELECT MAX(r.fetched_at) FROM refetch_status r JOIN matches m USING (match_id) "
+        "WHERE m.platform=?", (platform,)).fetchone()
+    return bool(row and row[0] and clock() - row[0] < idle_seconds)
+
+
 # ---------------------------------------------------------------- crawl steps
 
 def seed_players(client: RiotClient, conn, platform: str, tiers: list[str]) -> int:
@@ -295,7 +548,8 @@ def match_ids_for(client: RiotClient, region: str, puuid: str, count: int,
 
 def crawl(client: RiotClient, conn, platform: str, *, tiers, matches_per_player: int,
           days: float | None, patch: str | None, max_matches: int | None,
-          max_players: int | None, clock=time.time) -> dict:
+          max_players: int | None, salt: str | None = None, clock=time.time) -> dict:
+    """Crawl the ladder. With a salt, also links each saved match's picks to players."""
     region = PLATFORM_TO_REGION[platform]
     start_time = int(clock() - days * 86400) if days else None
 
@@ -321,6 +575,8 @@ def crawl(client: RiotClient, conn, platform: str, *, tiers, matches_per_player:
                 continue  # already seen via another player
             data = client.get(region, f"/lol/match/v5/matches/{match_id}")
             status = save_match(conn, match_id, platform, parse_match(data) if data else None, patch)
+            if status == "ok" and salt:
+                save_refetch(conn, match_id, platform, parse_participants(data, salt), int(clock()))
             stats["ok" if status == "ok" else "skipped"] += 1
             if stats["ok"] and stats["ok"] % 50 == 0 and status == "ok":
                 rate = stats["ok"] / max(clock() - started, 1) * 3600
@@ -340,6 +596,16 @@ def summary(conn) -> str:
     total = sum(n for _, n in rows)
     lines = [f"Database total: {total} usable matches"]
     lines += [f"  patch {p}: {n}" for p, n in rows[:5]]
+
+    def count(sql):
+        return conn.execute(sql).fetchone()[0]
+    missing = count("SELECT COUNT(*) FROM refetch_status WHERE status='missing'")
+    lines += [
+        f"Matches linked to players: {count('SELECT COUNT(*) FROM refetch_status')} "
+        f"({missing} no longer available)",
+        f"Players seen: {count('SELECT COUNT(*) FROM player_ids')}, "
+        f"mastery/rank fetched: {count('SELECT COUNT(*) FROM player_status')}",
+    ]
     return "\n".join(lines)
 
 
